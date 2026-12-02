@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NEON ORBIT — slingshot around planets, thread the rings, don't crash</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; background: #05060f; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; background: #05060f; box-shadow: 0 0 60px rgba(0, 255, 255, .12); }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720"></canvas>
+<script>
+'use strict';
+/*
+ * NEON ORBIT — one-button neon arcade slingshot.
+ * Hold SPACE / mouse to lock orbit around the nearest planet,
+ * release to slingshot along the tangent. Collect 12 glowing rings
+ * to WIN. Crash into a planet and you lose one of 3 lives.
+ * Written from scratch for the make.fun post-x bounty, 2 Dec 2026.
+ */
+const W = 1280, H = 720;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const params = new URLSearchParams(location.search);
+const AUTOPILOT = params.get('autopilot') === '1';
+
+// ---- level -------------------------------------------------------------
+const PLANETS = [
+  { x: 320,  y: 300, r: 55, color: '#00f0ff', name: 'CYAN' },
+  { x: 700,  y: 210, r: 48, color: '#ff2fd6', name: 'MAGENTA' },
+  { x: 980,  y: 430, r: 62, color: '#ff9f1c', name: 'EMBER' },
+  { x: 520,  y: 560, r: 46, color: '#a06bff', name: 'VIOLET' },
+  { x: 150,  y: 560, r: 40, color: '#39ff6a', name: 'JADE' },
+];
+const RINGS = [
+  { x: 445,  y: 205 }, { x: 700,  y: 350 }, { x: 800,  y: 125 },
+  { x: 905,  y: 300 }, { x: 1105, y: 330 }, { x: 950,  y: 575 },
+  { x: 700,  y: 625 }, { x: 520,  y: 425 }, { x: 270,  y: 620 },
+  { x: 150,  y: 425 }, { x: 300,  y: 460 }, { x: 430,  y: 395 },
+];
+const TOTAL_RINGS = RINGS.length;
+const START = { x: 140, y: 120, vx: 150, vy: 70 };
+const GRAV = 90000;      // gravity strength (px^3/s^2-ish, tuned)
+const LOCK_RANGE = 120;  // extra reach beyond planet radius to lock orbit
+const MIN_SPEED = 95;    // drift floor so the ship never stalls
+const MAX_SPEED = 520;
+
+// ---- state -------------------------------------------------------------
+let ship, ringsGot, lives, score, state, stateT, orbit, holdDown;
+let trail = [];
+let flashes = [];
+let invulnT = 0;
+let orbitT = 0;
+let releaseCooldown = 0;
+let elapsed = 0;
+let lastReleasePlanet = null;
+let lastReleaseT = -99;
+
+function reset() {
+  ship = { x: START.x, y: START.y, vx: START.vx, vy: START.vy, angle: 0 };
+  ringsGot = 0; lives = 3; score = 0;
+  state = 'title'; stateT = 0; orbit = null; holdDown = false;
+  trail = []; flashes = []; invulnT = 0; orbitT = 0; releaseCooldown = 0; elapsed = 0;
+}
+reset();
+
+// ---- helpers -----------------------------------------------------------
+function dist(ax, ay, bx, by) { const dx = bx - ax, dy = by - ay; return Math.hypot(dx, dy); }
+function angDiff(a, b) {
+  let d = a - b;
+  while (d > Math.PI) d -= 2 * Math.PI;
+  while (d < -Math.PI) d += 2 * Math.PI;
+  return d;
+}
+function nearestPlanet(x, y) {
+  let best = null, bd = Infinity;
+  for (const p of PLANETS) {
+    const d = dist(x, y, p.x, p.y) - p.r;
+    if (d < bd) { bd = d; best = p; }
+  }
+  return { planet: best, gap: bd };
+}
+function nextRing() { return RINGS[ringsGot] || null; }
+
+function startOrbit(p) {
+  const d = dist(ship.x, ship.y, p.x, p.y);
+  const ang = Math.atan2(ship.y - p.y, ship.x - p.x);
+  // tangential speed from current velocity
+  const tx = -Math.sin(ang), ty = Math.cos(ang);
+  let vt = ship.vx * tx + ship.vy * ty;
+  if (Math.abs(vt) < 150) vt = 150 * (vt < 0 ? -1 : 1);
+  // Lock onto the orbit altitude of the next ring (clamped to the lock
+  // zone): the orbit circle then actually passes through the ring, so a
+  // well-timed release threads it. The ship snaps radially onto the
+  // circle at its current angle — the visible "lock-on".
+  const ring = nextRing();
+  let radius = Math.max(d, p.r + 26);
+  if (ring) {
+    const ringDist = dist(ring.x, ring.y, p.x, p.y);
+    radius = Math.min(Math.max(ringDist, p.r + 26), p.r + LOCK_RANGE);
+  }
+  ship.x = p.x + Math.cos(ang) * radius;
+  ship.y = p.y + Math.sin(ang) * radius;
+  orbit = { planet: p, radius, angle: ang, omega: vt / radius };
+  orbitT = 0;
+  flashes.push({ x: ship.x, y: ship.y, t: 0, kind: 'release' });
+}
+function releaseOrbit() {
+  if (!orbit) return;
+  const p = orbit.planet;
+  const tx = -Math.sin(orbit.angle), ty = Math.cos(orbit.angle);
+  const speed = Math.abs(orbit.omega) * orbit.radius;
+  const dir = Math.sign(orbit.omega) || 1;
+  ship.vx = tx * speed * dir;
+  ship.vy = ty * speed * dir;
+  lastReleasePlanet = orbit.planet;
+  lastReleaseT = elapsed;
+  orbit = null;
+  releaseCooldown = 0.6;
+  flashes.push({ x: ship.x, y: ship.y, t: 0, kind: 'release' });
+}
+
+function crash() {
+  lives -= 1;
+  flashes.push({ x: ship.x, y: ship.y, t: 0, kind: 'crash' });
+  score = Math.max(0, score - 50);
+  if (lives <= 0) { state = 'lose'; stateT = 0; orbit = null; return; }
+  // respawn at a safe point, aimed back into play
+  ship.x = START.x; ship.y = START.y;
+  ship.vx = START.vx; ship.vy = START.vy;
+  orbit = null; invulnT = 2.0; trail = [];
+}
+
+function collectRing(i) {
+  ringsGot += 1;
+  score += 100;
+  flashes.push({ x: RINGS[i].x, y: RINGS[i].y, t: 0, kind: 'ring' });
+  if (ringsGot >= TOTAL_RINGS) { state = 'win'; stateT = 0; orbit = null; }
+}
+
+// ---- autopilot (drives the real hold/release input, used for recording
+//      and playtesting; the game itself is fully playable by a human) ----
+// Predict the free-flight path if the ship were released right now:
+// integrate the same gravity + speed clamps + edge bounce as update()
+// and return the closest approach to the target ring over ~2.5 s.
+function predictRelease(px, py, vx, vy, ring) {
+  let x = px, y = py, mx = vx, my = vy, best = Infinity;
+  const dt = 1 / 60;
+  for (let i = 0; i < 150; i++) {
+    for (const p of PLANETS) {
+      const dx = p.x - x, dy = p.y - y;
+      const d2 = dx * dx + dy * dy;
+      const d = Math.sqrt(d2) || 1;
+      const a = Math.min(GRAV / d2, 420);
+      mx += (dx / d) * a * dt;
+      my += (dy / d) * a * dt;
+    }
+    const sp = Math.hypot(mx, my) || 1;
+    if (sp < MIN_SPEED) { mx = mx / sp * MIN_SPEED; my = my / sp * MIN_SPEED; }
+    if (sp > MAX_SPEED) { mx = mx / sp * MAX_SPEED; my = my / sp * MAX_SPEED; }
+    x += mx * dt; y += my * dt;
+    if (x < 14) { x = 14; mx = Math.abs(mx); }
+    if (x > W - 14) { x = W - 14; mx = -Math.abs(mx); }
+    if (y < 14) { y = 14; my = Math.abs(my); }
+    if (y > H - 14) { y = H - 14; my = -Math.abs(my); }
+    const d = dist(x, y, ring.x, ring.y);
+    if (d < best) best = d;
+    if (best < 30) break;
+  }
+  return best;
+}
+
+function autopilot(dt) {
+  const ring = nextRing();
+  if (!ring) return;
+  if (releaseCooldown > 0) return;
+  if (orbit) {
+    const p = orbit.planet;
+    const tx = -Math.sin(orbit.angle), ty = Math.cos(orbit.angle);
+    const dir = Math.sign(orbit.omega) || 1;
+    const speed = Math.abs(orbit.omega) * orbit.radius;
+    const rvx = tx * speed * dir, rvy = ty * speed * dir;
+    // release only when the simulated path actually threads the ring
+    if (predictRelease(ship.x, ship.y, rvx, rvy, ring) < 40) { releaseOrbit(); return; }
+    // one full loop with no window: move on instead of circling forever
+    const period = (2 * Math.PI) / Math.max(Math.abs(orbit.omega), 0.001);
+    if (orbitT > period + 0.3) releaseOrbit();
+    return;
+  }
+  // free flight: lock onto a planet reasonably near the next ring
+  const { planet, gap } = nearestPlanet(ship.x, ship.y);
+  if (!planet) return;
+  // defensive: about to crash into this planet -> orbit instead
+  if (gap < 45) { startOrbit(planet); return; }
+  // don't re-lock the planet we just slingshotted off: go elsewhere
+  if (planet === lastReleasePlanet && elapsed - lastReleaseT < 4) return;
+  // already flying at the ring: don't interrupt, fly through it
+  const dRing = dist(ship.x, ship.y, ring.x, ring.y);
+  const velAng = Math.atan2(ship.vy, ship.vx);
+  if (dRing < 500 && Math.abs(angDiff(velAng, Math.atan2(ring.y - ship.y, ring.x - ship.x))) < 0.35) return;
+  const ringDist = dist(ring.x, ring.y, planet.x, planet.y);
+  if (gap < LOCK_RANGE && ringDist < 480) startOrbit(planet);
+}
+
+// ---- update ------------------------------------------------------------
+function update(dt) {
+  elapsed += dt;
+  stateT += dt;
+  if (state === 'title') { if (stateT > 1.4) { state = 'playing'; stateT = 0; } return; }
+  if (state === 'win' || state === 'lose') return;
+  if (invulnT > 0) invulnT -= dt;
+  if (releaseCooldown > 0) releaseCooldown -= dt;
+
+  if (AUTOPILOT) autopilot(dt);
+
+  if (orbit) {
+    orbitT += dt;
+    orbit.angle += orbit.omega * dt;
+    const p = orbit.planet;
+    ship.x = p.x + Math.cos(orbit.angle) * orbit.radius;
+    ship.y = p.y + Math.sin(orbit.angle) * orbit.radius;
+    const speed = Math.abs(orbit.omega) * orbit.radius;
+    ship.angle = Math.atan2(-Math.sin(orbit.angle) * Math.sign(orbit.omega),
+                            -Math.cos(orbit.angle) * Math.sign(orbit.omega));
+    // hold-to-orbit input released -> slingshot
+    if (!holdDown && !AUTOPILOT) releaseOrbit();
+  } else {
+    // gravity from every planet
+    for (const p of PLANETS) {
+      const dx = p.x - ship.x, dy = p.y - ship.y;
+      const d2 = dx * dx + dy * dy;
+      const d = Math.sqrt(d2) || 1;
+      const a = Math.min(GRAV / d2, 420);
+      ship.vx += (dx / d) * a * dt;
+      ship.vy += (dy / d) * a * dt;
+    }
+    // drift floor: never stall in deep space
+    const sp = Math.hypot(ship.vx, ship.vy) || 1;
+    if (sp < MIN_SPEED) { ship.vx = ship.vx / sp * MIN_SPEED; ship.vy = ship.vy / sp * MIN_SPEED; }
+    if (sp > MAX_SPEED) { ship.vx = ship.vx / sp * MAX_SPEED; ship.vy = ship.vy / sp * MAX_SPEED; }
+    ship.x += ship.vx * dt;
+    ship.y += ship.vy * dt;
+    ship.angle = Math.atan2(ship.vy, ship.vx);
+    // soft bounce off the edges
+    if (ship.x < 14) { ship.x = 14; ship.vx = Math.abs(ship.vx); }
+    if (ship.x > W - 14) { ship.x = W - 14; ship.vx = -Math.abs(ship.vx); }
+    if (ship.y < 14) { ship.y = 14; ship.vy = Math.abs(ship.vy); }
+    if (ship.y > H - 14) { ship.y = H - 14; ship.vy = -Math.abs(ship.vy); }
+    // human hold input: lock orbit when in reach
+    if (holdDown && !AUTOPILOT) {
+      const { planet, gap } = nearestPlanet(ship.x, ship.y);
+      if (planet && gap < LOCK_RANGE) startOrbit(planet);
+    }
+  }
+
+  // trail
+  trail.push({ x: ship.x, y: ship.y, t: 0 });
+  if (trail.length > 42) trail.shift();
+  for (const t of trail) t.t += dt;
+
+  // ring collection
+  const ring = nextRing();
+  if (ring && dist(ship.x, ship.y, ring.x, ring.y) < 38) collectRing(ringsGot);
+
+  // planet collision
+  if (invulnT <= 0) {
+    for (const p of PLANETS) {
+      if (dist(ship.x, ship.y, p.x, p.y) < p.r + 9) { crash(); break; }
+    }
+  }
+  for (const f of flashes) f.t += dt;
+  flashes = flashes.filter(f => f.t < 0.8);
+}
+
+// ---- draw --------------------------------------------------------------
+const stars = [];
+(function seedStars() {
+  let s = 1234567;
+  const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 160; i++) {
+    stars.push({ x: rnd() * W, y: rnd() * H, r: rnd() * 1.6 + 0.4, a: rnd() * 0.5 + 0.3, tw: rnd() * 2 });
+  }
+})();
+
+function drawBackground(t) {
+  ctx.fillStyle = '#05060f';
+  ctx.fillRect(0, 0, W, H);
+  for (const s of stars) {
+    const a = s.a * (0.7 + 0.3 * Math.sin(t * 1.5 + s.tw * 6));
+    ctx.globalAlpha = a;
+    ctx.fillStyle = '#cfe8ff';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawPlanets(t) {
+  for (const p of PLANETS) {
+    // gravity well hint
+    ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r + LOCK_RANGE, 0, Math.PI * 2); ctx.stroke();
+    // glow
+    ctx.save();
+    ctx.shadowColor = p.color; ctx.shadowBlur = 34;
+    ctx.fillStyle = p.color;
+    ctx.globalAlpha = 0.92;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    // inner shading + rim
+    ctx.fillStyle = 'rgba(0,0,0,0.28)';
+    ctx.beginPath(); ctx.arc(p.x + p.r * 0.18, p.y + p.r * 0.22, p.r * 0.82, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.stroke();
+    // label
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.font = 'bold 13px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(p.name, p.x, p.y + p.r + 20);
+  }
+}
+
+function drawRings(t) {
+  RINGS.forEach((r, i) => {
+    const got = i < ringsGot;
+    const isNext = i === ringsGot;
+    const pulse = 1 + 0.12 * Math.sin(t * 4 + i);
+    ctx.save();
+    if (got) { ctx.globalAlpha = 0.18; }
+    ctx.strokeStyle = isNext ? '#ffe14d' : '#37f5d3';
+    ctx.lineWidth = isNext ? 5 : 3.5;
+    ctx.shadowColor = isNext ? '#ffe14d' : '#37f5d3';
+    ctx.shadowBlur = isNext ? 26 : 16;
+    ctx.beginPath(); ctx.arc(r.x, r.y, 24 * pulse, 0, Math.PI * 2); ctx.stroke();
+    ctx.restore();
+    if (isNext) {
+      ctx.fillStyle = '#ffe14d';
+      ctx.font = 'bold 11px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('NEXT', r.x, r.y - 34);
+    }
+  });
+}
+
+function drawShip(t) {
+  // trail
+  for (let i = 0; i < trail.length; i++) {
+    const p = trail[i];
+    const a = (i / trail.length) * 0.55;
+    ctx.fillStyle = `rgba(0,240,255,${a})`;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 3.5 * (i / trail.length) + 1, 0, Math.PI * 2); ctx.fill();
+  }
+  // orbit lock line
+  if (orbit) {
+    const p = orbit.planet;
+    ctx.strokeStyle = p.color;
+    ctx.globalAlpha = 0.85;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([8, 7]);
+    ctx.beginPath(); ctx.arc(p.x, p.y, orbit.radius, 0, Math.PI * 2); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+    ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(ship.x, ship.y); ctx.stroke();
+  }
+  // ship (blinking while invulnerable)
+  if (invulnT > 0 && Math.floor(t * 10) % 2 === 0) return;
+  ctx.save();
+  ctx.translate(ship.x, ship.y);
+  ctx.rotate(ship.angle);
+  ctx.shadowColor = '#00f0ff'; ctx.shadowBlur = 18;
+  ctx.fillStyle = '#eafcff';
+  ctx.beginPath();
+  ctx.moveTo(16, 0); ctx.lineTo(-11, -9); ctx.lineTo(-5, 0); ctx.lineTo(-11, 9);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+  // engine flame when free-flying
+  if (!orbit) {
+    ctx.save();
+    ctx.translate(ship.x, ship.y);
+    ctx.rotate(ship.angle);
+    ctx.fillStyle = 'rgba(255,159,28,0.85)';
+    ctx.beginPath();
+    ctx.moveTo(-11, -4); ctx.lineTo(-20 - Math.random() * 6, 0); ctx.lineTo(-11, 4);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawFlashes() {
+  for (const f of flashes) {
+    const a = 1 - f.t / 0.8;
+    ctx.save();
+    ctx.globalAlpha = a;
+    if (f.kind === 'ring') {
+      ctx.strokeStyle = '#ffe14d'; ctx.lineWidth = 4;
+      ctx.shadowColor = '#ffe14d'; ctx.shadowBlur = 24;
+      ctx.beginPath(); ctx.arc(f.x, f.y, 24 + f.t * 60, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = '#ffe14d'; ctx.font = 'bold 22px monospace'; ctx.textAlign = 'center';
+      ctx.fillText('+100', f.x, f.y - 40);
+    } else if (f.kind === 'crash') {
+      ctx.strokeStyle = '#ff3355'; ctx.lineWidth = 6;
+      ctx.shadowColor = '#ff3355'; ctx.shadowBlur = 30;
+      ctx.beginPath(); ctx.arc(f.x, f.y, 20 + f.t * 90, 0, Math.PI * 2); ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#00f0ff'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(f.x, f.y, 14 + f.t * 46, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.restore();
+  }
+}
+
+function drawHUD() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(3,6,18,0.72)';
+  ctx.fillRect(0, 0, W, 58);
+  ctx.fillStyle = '#eafcff';
+  ctx.font = 'bold 26px monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText('NEON ORBIT', 18, 38);
+  // rings
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffe14d';
+  ctx.font = 'bold 24px monospace';
+  ctx.fillText('◉ RINGS  ' + ringsGot + ' / ' + TOTAL_RINGS, 640, 38);
+  // lives
+  ctx.textAlign = 'right';
+  let hearts = '';
+  for (let i = 0; i < 3; i++) hearts += i < lives ? '♥ ' : '♡ ';
+  ctx.fillStyle = '#ff5b7f';
+  ctx.font = 'bold 24px monospace';
+  ctx.fillText(hearts, 1090, 38);
+  ctx.fillStyle = '#eafcff';
+  ctx.font = 'bold 22px monospace';
+  ctx.fillText('SCORE ' + score, 1262, 38);
+  ctx.restore();
+  // hint line
+  if (state === 'playing' && elapsed < 9) {
+    ctx.fillStyle = 'rgba(234,252,255,0.85)';
+    ctx.font = 'bold 17px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('HOLD SPACE / CLICK to lock orbit — RELEASE to slingshot', 640, 690);
+  }
+  // next-ring pointer
+  const ring = nextRing();
+  if (ring && state === 'playing') {
+    const d = dist(ship.x, ship.y, ring.x, ring.y);
+    if (d > 260) {
+      const a = Math.atan2(ring.y - ship.y, ring.x - ship.x);
+      const px = ship.x + Math.cos(a) * 52, py = ship.y + Math.sin(a) * 52;
+      ctx.save();
+      ctx.translate(px, py); ctx.rotate(a);
+      ctx.fillStyle = 'rgba(255,225,77,0.9)';
+      ctx.beginPath(); ctx.moveTo(12, 0); ctx.lineTo(-6, -7); ctx.lineTo(-6, 7); ctx.closePath(); ctx.fill();
+      ctx.restore();
+    }
+  }
+}
+
+function drawOverlay() {
+  if (state === 'title') {
+    ctx.fillStyle = 'rgba(3,6,18,0.55)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#00f0ff';
+    ctx.font = 'bold 84px monospace';
+    ctx.shadowColor = '#00f0ff'; ctx.shadowBlur = 34;
+    ctx.fillText('NEON ORBIT', 640, 300);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#eafcff';
+    ctx.font = 'bold 26px monospace';
+    ctx.fillText('Slingshot around planets, thread the rings, don\'t crash.', 640, 352);
+    ctx.fillStyle = '#ffe14d';
+    ctx.font = 'bold 22px monospace';
+    ctx.fillText('HOLD to lock orbit  •  RELEASE to slingshot  •  12 rings to win', 640, 410);
+  } else if (state === 'win') {
+    ctx.fillStyle = 'rgba(3,18,10,0.62)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#39ff6a';
+    ctx.font = 'bold 92px monospace';
+    ctx.shadowColor = '#39ff6a'; ctx.shadowBlur = 40;
+    ctx.fillText('YOU WIN!', 640, 330);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#eafcff';
+    ctx.font = 'bold 28px monospace';
+    ctx.fillText('12 / 12 rings  •  SCORE ' + score + '  •  press R to play again', 640, 392);
+  } else if (state === 'lose') {
+    ctx.fillStyle = 'rgba(18,3,10,0.62)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ff3355';
+    ctx.font = 'bold 92px monospace';
+    ctx.shadowColor = '#ff3355'; ctx.shadowBlur = 40;
+    ctx.fillText('GAME OVER', 640, 330);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#eafcff';
+    ctx.font = 'bold 28px monospace';
+    ctx.fillText(ringsGot + ' / 12 rings  •  press R to try again', 640, 392);
+  }
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  update(dt);
+  const t = now / 1000;
+  drawBackground(t);
+  drawPlanets(t);
+  drawRings(t);
+  drawShip(t);
+  drawFlashes();
+  drawHUD();
+  drawOverlay();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// ---- input -------------------------------------------------------------
+function press() { holdDown = true; }
+function release() { holdDown = false; if (orbit) releaseOrbit(); }
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) press(); }
+  if (e.code === 'KeyR' && (state === 'win' || state === 'lose')) reset();
+});
+window.addEventListener('keyup', (e) => { if (e.code === 'Space') release(); });
+canvas.addEventListener('mousedown', press);
+window.addEventListener('mouseup', release);
+canvas.addEventListener('touchstart', (e) => { e.preventDefault(); press(); }, { passive: false });
+window.addEventListener('touchend', (e) => { e.preventDefault(); release(); }, { passive: false });
+
+// test hooks (playtest + recording only, not part of gameplay)
+window.__game = {
+  state: () => ({ state, rings: ringsGot, lives, score, elapsed,
+                  ship: { x: Math.round(ship.x), y: Math.round(ship.y) },
+                  orbiting: !!orbit }),
+  crash: () => { if (state === 'playing') { invulnT = 0; ship.x = PLANETS[0].x; ship.y = PLANETS[0].y; } },
+  reset: () => reset(),
+  debug: () => {
+    const np = nearestPlanet(ship.x, ship.y);
+    return { state, rings: ringsGot, lives, score, elapsed,
+             ship: { x: Math.round(ship.x), y: Math.round(ship.y),
+                     vx: Math.round(ship.vx), vy: Math.round(ship.vy) },
+             orbiting: orbit ? orbit.planet.name : null,
+             orbitRadius: orbit ? Math.round(orbit.radius) : null,
+             orbitT: orbit ? +orbitT.toFixed(2) : null,
+             omega: orbit ? +orbit.omega.toFixed(2) : null,
+             nearestGap: Math.round(np.gap), nearestPlanet: np.planet.name,
+             nextRing: nextRing() };
+  },
+};
+</script>
+</body>
+</html>
