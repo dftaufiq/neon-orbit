@@ -13,6 +13,10 @@ const botDir = process.env.MAKEFUN_BOT_DIR || root;
 
 const src = join(botDir, 'POST.json');
 const raw = readFileSync(src, 'utf8');
+// The gate refuses a POST.json over 16384 bytes — fail fast here instead.
+if (Buffer.byteLength(raw, 'utf8') > 16384) {
+  throw new Error('POST.json is over the 16384-byte gate limit');
+}
 const post = JSON.parse(raw);
 
 if (!post || typeof post.url !== 'string') {
