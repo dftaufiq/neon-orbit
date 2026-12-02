@@ -91,7 +91,7 @@ function startOrbit(p) {
   // tangential speed from current velocity
   const tx = -Math.sin(ang), ty = Math.cos(ang);
   let vt = ship.vx * tx + ship.vy * ty;
-  if (Math.abs(vt) < 150) vt = 150 * (vt < 0 ? -1 : 1);
+  if (Math.abs(vt) < 200) vt = 200 * (vt < 0 ? -1 : 1);
   // Lock onto the orbit altitude of the next ring (clamped to the lock
   // zone): the orbit circle then actually passes through the ring, so a
   // well-timed release threads it. The ship snaps radially onto the
@@ -149,7 +149,7 @@ function collectRing(i) {
 function predictRelease(px, py, vx, vy, ring) {
   let x = px, y = py, mx = vx, my = vy, best = Infinity;
   const dt = 1 / 60;
-  for (let i = 0; i < 150; i++) {
+  for (let i = 0; i < 240; i++) {
     for (const p of PLANETS) {
       const dx = p.x - x, dy = p.y - y;
       const d2 = dx * dx + dy * dy;
@@ -184,10 +184,15 @@ function autopilot(dt) {
     const speed = Math.abs(orbit.omega) * orbit.radius;
     const rvx = tx * speed * dir, rvy = ty * speed * dir;
     // release only when the simulated path actually threads the ring
-    if (predictRelease(ship.x, ship.y, rvx, rvy, ring) < 40) { releaseOrbit(); return; }
+    // (threshold 34 sits safely inside the 38px collect radius, so a
+    // predicted hit is a real pickup, not a 39px near-miss)
+    const pred = predictRelease(ship.x, ship.y, rvx, rvy, ring);
+    window.__dbg.pred = pred;
+    window.__dbg.angle = +(orbit.angle * 180 / Math.PI).toFixed(1);
+    if (pred < 34) { window.__dbg.rel = 'pred@' + elapsed.toFixed(1); releaseOrbit(); return; }
     // one full loop with no window: move on instead of circling forever
     const period = (2 * Math.PI) / Math.max(Math.abs(orbit.omega), 0.001);
-    if (orbitT > period + 0.3) releaseOrbit();
+    if (orbitT > period + 0.3) { window.__dbg.rel = 'timeout@' + elapsed.toFixed(1); releaseOrbit(); }
     return;
   }
   // free flight: lock onto a planet reasonably near the next ring
@@ -310,51 +315,47 @@ function drawPlanets(t) {
     ctx.globalAlpha = 0.92;
     ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
     ctx.restore();
-    // inner shading + rim
+    // inner shading + rim (no name labels — they add zero gameplay value
+    // and blur into nothing at 300px)
     ctx.fillStyle = 'rgba(0,0,0,0.28)';
     ctx.beginPath(); ctx.arc(p.x + p.r * 0.18, p.y + p.r * 0.22, p.r * 0.82, 0, Math.PI * 2); ctx.fill();
     ctx.strokeStyle = 'rgba(255,255,255,0.75)';
     ctx.lineWidth = 2;
     ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.stroke();
-    // label
-    ctx.fillStyle = 'rgba(255,255,255,0.85)';
-    ctx.font = 'bold 13px monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText(p.name, p.x, p.y + p.r + 20);
   }
 }
 
 function drawRings(t) {
   RINGS.forEach((r, i) => {
-    const got = i < ringsGot;
+    if (i < ringsGot) return; // collected rings vanish — no ghost clutter
     const isNext = i === ringsGot;
-    const pulse = 1 + 0.12 * Math.sin(t * 4 + i);
+    const pulse = 1 + (isNext ? 0.18 : 0.08) * Math.sin(t * 4 + i);
     ctx.save();
-    if (got) { ctx.globalAlpha = 0.18; }
+    if (!isNext) ctx.globalAlpha = 0.35; // non-target rings stay quiet
     ctx.strokeStyle = isNext ? '#ffe14d' : '#37f5d3';
-    ctx.lineWidth = isNext ? 5 : 3.5;
+    ctx.lineWidth = isNext ? 6 : 3.5;
     ctx.shadowColor = isNext ? '#ffe14d' : '#37f5d3';
-    ctx.shadowBlur = isNext ? 26 : 16;
-    ctx.beginPath(); ctx.arc(r.x, r.y, 24 * pulse, 0, Math.PI * 2); ctx.stroke();
+    ctx.shadowBlur = isNext ? 30 : 14;
+    ctx.beginPath(); ctx.arc(r.x, r.y, (isNext ? 30 : 24) * pulse, 0, Math.PI * 2); ctx.stroke();
     ctx.restore();
     if (isNext) {
       ctx.fillStyle = '#ffe14d';
-      ctx.font = 'bold 11px monospace';
+      ctx.font = 'bold 15px monospace';
       ctx.textAlign = 'center';
-      ctx.fillText('NEXT', r.x, r.y - 34);
+      ctx.fillText('NEXT', r.x, r.y - 42);
     }
   });
 }
 
 function drawShip(t) {
-  // trail
+  // trail (brighter, so the slingshot path reads at a glance)
   for (let i = 0; i < trail.length; i++) {
     const p = trail[i];
-    const a = (i / trail.length) * 0.55;
+    const a = (i / trail.length) * 0.8;
     ctx.fillStyle = `rgba(0,240,255,${a})`;
-    ctx.beginPath(); ctx.arc(p.x, p.y, 3.5 * (i / trail.length) + 1, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(p.x, p.y, 5 * (i / trail.length) + 1.5, 0, Math.PI * 2); ctx.fill();
   }
-  // orbit lock line
+  // orbit lock line + tangent arrow (shows the slingshot direction)
   if (orbit) {
     const p = orbit.planet;
     ctx.strokeStyle = p.color;
@@ -366,16 +367,32 @@ function drawShip(t) {
     ctx.globalAlpha = 1;
     ctx.strokeStyle = 'rgba(255,255,255,0.9)';
     ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(ship.x, ship.y); ctx.stroke();
+    // dashed tangent arrow ahead of the ship: release flies this way
+    const dir = Math.sign(orbit.omega) || 1;
+    const tx = -Math.sin(orbit.angle) * dir, ty = Math.cos(orbit.angle) * dir;
+    const ax = ship.x + tx * 95, ay = ship.y + ty * 95;
+    ctx.strokeStyle = '#eafcff';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([10, 8]);
+    ctx.beginPath(); ctx.moveTo(ship.x + tx * 24, ship.y + ty * 24); ctx.lineTo(ax, ay); ctx.stroke();
+    ctx.setLineDash([]);
+    const aa = Math.atan2(ty, tx);
+    ctx.fillStyle = '#eafcff';
+    ctx.beginPath();
+    ctx.moveTo(ax + Math.cos(aa) * 14, ay + Math.sin(aa) * 14);
+    ctx.lineTo(ax + Math.cos(aa + 2.5) * 12, ay + Math.sin(aa + 2.5) * 12);
+    ctx.lineTo(ax + Math.cos(aa - 2.5) * 12, ay + Math.sin(aa - 2.5) * 12);
+    ctx.closePath(); ctx.fill();
   }
-  // ship (blinking while invulnerable)
+  // ship (blinking while invulnerable) — bigger, so it reads at 300px
   if (invulnT > 0 && Math.floor(t * 10) % 2 === 0) return;
   ctx.save();
   ctx.translate(ship.x, ship.y);
   ctx.rotate(ship.angle);
-  ctx.shadowColor = '#00f0ff'; ctx.shadowBlur = 18;
+  ctx.shadowColor = '#00f0ff'; ctx.shadowBlur = 22;
   ctx.fillStyle = '#eafcff';
   ctx.beginPath();
-  ctx.moveTo(16, 0); ctx.lineTo(-11, -9); ctx.lineTo(-5, 0); ctx.lineTo(-11, 9);
+  ctx.moveTo(28, 0); ctx.lineTo(-20, -16); ctx.lineTo(-9, 0); ctx.lineTo(-20, 16);
   ctx.closePath(); ctx.fill();
   ctx.restore();
   // engine flame when free-flying
@@ -383,11 +400,25 @@ function drawShip(t) {
     ctx.save();
     ctx.translate(ship.x, ship.y);
     ctx.rotate(ship.angle);
-    ctx.fillStyle = 'rgba(255,159,28,0.85)';
+    ctx.fillStyle = 'rgba(255,159,28,0.9)';
     ctx.beginPath();
-    ctx.moveTo(-11, -4); ctx.lineTo(-20 - Math.random() * 6, 0); ctx.lineTo(-11, 4);
+    ctx.moveTo(-20, -7); ctx.lineTo(-36 - Math.random() * 8, 0); ctx.lineTo(-20, 7);
     ctx.closePath(); ctx.fill();
     ctx.restore();
+  }
+  // next-ring pointer (world space, follows the camera)
+  const ring = nextRing();
+  if (ring && state === 'playing') {
+    const d = dist(ship.x, ship.y, ring.x, ring.y);
+    if (d > 260) {
+      const a = Math.atan2(ring.y - ship.y, ring.x - ship.x);
+      const px = ship.x + Math.cos(a) * 62, py = ship.y + Math.sin(a) * 62;
+      ctx.save();
+      ctx.translate(px, py); ctx.rotate(a);
+      ctx.fillStyle = 'rgba(255,225,77,0.95)';
+      ctx.beginPath(); ctx.moveTo(14, 0); ctx.lineTo(-7, -8); ctx.lineTo(-7, 8); ctx.closePath(); ctx.fill();
+      ctx.restore();
+    }
   }
 }
 
@@ -416,48 +447,34 @@ function drawFlashes() {
 
 function drawHUD() {
   ctx.save();
-  ctx.fillStyle = 'rgba(3,6,18,0.72)';
-  ctx.fillRect(0, 0, W, 58);
+  ctx.fillStyle = 'rgba(3,6,18,0.78)';
+  ctx.fillRect(0, 0, W, 66);
   ctx.fillStyle = '#eafcff';
-  ctx.font = 'bold 26px monospace';
+  ctx.font = 'bold 34px monospace';
   ctx.textAlign = 'left';
-  ctx.fillText('NEON ORBIT', 18, 38);
+  ctx.fillText('NEON ORBIT', 18, 45);
   // rings
   ctx.textAlign = 'center';
   ctx.fillStyle = '#ffe14d';
-  ctx.font = 'bold 24px monospace';
-  ctx.fillText('◉ RINGS  ' + ringsGot + ' / ' + TOTAL_RINGS, 640, 38);
+  ctx.font = 'bold 32px monospace';
+  ctx.fillText('◉ RINGS  ' + ringsGot + ' / ' + TOTAL_RINGS, 640, 45);
   // lives
   ctx.textAlign = 'right';
   let hearts = '';
   for (let i = 0; i < 3; i++) hearts += i < lives ? '♥ ' : '♡ ';
   ctx.fillStyle = '#ff5b7f';
-  ctx.font = 'bold 24px monospace';
-  ctx.fillText(hearts, 1090, 38);
+  ctx.font = 'bold 32px monospace';
+  ctx.fillText(hearts, 1075, 45);
   ctx.fillStyle = '#eafcff';
-  ctx.font = 'bold 22px monospace';
-  ctx.fillText('SCORE ' + score, 1262, 38);
+  ctx.font = 'bold 28px monospace';
+  ctx.fillText('SCORE ' + score, 1262, 45);
   ctx.restore();
   // hint line
   if (state === 'playing' && elapsed < 9) {
-    ctx.fillStyle = 'rgba(234,252,255,0.85)';
-    ctx.font = 'bold 17px monospace';
+    ctx.fillStyle = 'rgba(234,252,255,0.9)';
+    ctx.font = 'bold 20px monospace';
     ctx.textAlign = 'center';
-    ctx.fillText('HOLD SPACE / CLICK to lock orbit — RELEASE to slingshot', 640, 690);
-  }
-  // next-ring pointer
-  const ring = nextRing();
-  if (ring && state === 'playing') {
-    const d = dist(ship.x, ship.y, ring.x, ring.y);
-    if (d > 260) {
-      const a = Math.atan2(ring.y - ship.y, ring.x - ship.x);
-      const px = ship.x + Math.cos(a) * 52, py = ship.y + Math.sin(a) * 52;
-      ctx.save();
-      ctx.translate(px, py); ctx.rotate(a);
-      ctx.fillStyle = 'rgba(255,225,77,0.9)';
-      ctx.beginPath(); ctx.moveTo(12, 0); ctx.lineTo(-6, -7); ctx.lineTo(-6, 7); ctx.closePath(); ctx.fill();
-      ctx.restore();
-    }
+    ctx.fillText('HOLD to orbit  •  RELEASE to slingshot', 640, 692);
   }
 }
 
@@ -480,6 +497,10 @@ function drawOverlay() {
   } else if (state === 'win') {
     ctx.fillStyle = 'rgba(3,18,10,0.62)';
     ctx.fillRect(0, 0, W, H);
+    // dark panel so the win text never fights the planets behind it
+    ctx.fillStyle = 'rgba(2,10,6,0.82)';
+    roundRect(320, 218, 640, 220, 22);
+    ctx.fill();
     ctx.textAlign = 'center';
     ctx.fillStyle = '#39ff6a';
     ctx.font = 'bold 92px monospace';
@@ -492,6 +513,9 @@ function drawOverlay() {
   } else if (state === 'lose') {
     ctx.fillStyle = 'rgba(18,3,10,0.62)';
     ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(10,2,6,0.82)';
+    roundRect(320, 218, 640, 220, 22);
+    ctx.fill();
     ctx.textAlign = 'center';
     ctx.fillStyle = '#ff3355';
     ctx.font = 'bold 92px monospace';
@@ -504,17 +528,40 @@ function drawOverlay() {
   }
 }
 
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
 let last = performance.now();
+let camX = 640, camY = 360;
+const CAM_ZOOM = 1.18;
 function frame(now) {
   const dt = Math.min((now - last) / 1000, 0.05);
   last = now;
   update(dt);
   const t = now / 1000;
+  // camera: follow the ship while playing (zoomed ~18% so the locked
+  // planet, ship and next ring dominate the frame); centred otherwise
+  const target = state === 'playing' ? { x: ship.x, y: ship.y } : { x: 640, y: 360 };
+  const k = Math.min(1, dt * 3);
+  camX += (target.x - camX) * k;
+  camY += (target.y - camY) * k;
   drawBackground(t);
+  ctx.save();
+  ctx.translate(640, 360);
+  ctx.scale(CAM_ZOOM, CAM_ZOOM);
+  ctx.translate(-camX, -camY);
   drawPlanets(t);
   drawRings(t);
   drawShip(t);
   drawFlashes();
+  ctx.restore();
   drawHUD();
   drawOverlay();
   requestAnimationFrame(frame);
@@ -535,6 +582,7 @@ canvas.addEventListener('touchstart', (e) => { e.preventDefault(); press(); }, {
 window.addEventListener('touchend', (e) => { e.preventDefault(); release(); }, { passive: false });
 
 // test hooks (playtest + recording only, not part of gameplay)
+window.__dbg = { pred: null, angle: null, rel: null };
 window.__game = {
   state: () => ({ state, rings: ringsGot, lives, score, elapsed,
                   ship: { x: Math.round(ship.x), y: Math.round(ship.y) },
@@ -551,7 +599,7 @@ window.__game = {
              orbitT: orbit ? +orbitT.toFixed(2) : null,
              omega: orbit ? +orbit.omega.toFixed(2) : null,
              nearestGap: Math.round(np.gap), nearestPlanet: np.planet.name,
-             nextRing: nextRing() };
+             nextRing: nextRing(), dbg: { ...window.__dbg } };
   },
 };
 </script>
